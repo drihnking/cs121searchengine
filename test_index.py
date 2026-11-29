@@ -147,6 +147,20 @@ class TestIndex(unittest.TestCase):
         self.assertEqual(document["tokens"], ["comput", "scienc", "comput", "scienc"])
         self.assertEqual(document["important_tokens"], ["comput", "scienc"])
 
+    #------------------- DUPLICATE CHECKING -------------------#
+    def test_compute_simhash_requires_at_least_three_tokens(self):
+        tokens = ["computer", "science"]
+        self.assertIsNone(compute_simhash(tokens))
+
+    def test_compute_simhash_returns_64_bit_int(self):
+        tokens = ["we", "love", "computer", "science"]
+        self.assertEqual(compute_simhash(tokens), 136_9800_8263_7511_1168)
+
+    def test_identical_documents_have_same_simhashes(self):
+        tokens1 = ["we", "love", "computer", "science"]
+        tokens2 = ["we", "love", "computer", "science"]
+        self.assertEqual(hamming_distance(compute_simhash(tokens1), compute_simhash(tokens2)), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
