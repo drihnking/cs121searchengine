@@ -176,8 +176,7 @@ def compute_pagerank(graph, damping=0.85, iterations=50, tolerance=1e-10):
     return rank
 
 
-def compute_hits(graph, seed_docs, max_seeds=200, max_base=2000,
-                 iterations=25, reverse_graph=None):
+def compute_hits(graph, seed_docs, max_seeds=200, max_base=2000, iterations=25, reverse_graph=None):
     """HITS authority scores for query results; optional precomputed reverse graph."""
     roots = list(dict.fromkeys(seed_docs))[:max_seeds]
     if not roots:
@@ -212,7 +211,7 @@ def compute_hits(graph, seed_docs, max_seeds=200, max_base=2000,
 
 
 def build_all(corpus, output_dir):
-    # build the link files first, then calculate global pagerank
+    """Build the link files first, then calculate global pagerank."""
     stats = build_link_data(corpus, output_dir)
     graph = load_graph(Path(output_dir) / 'link_graph.jsonl', stats['indexed_documents'])
     ranks = compute_pagerank(graph)
