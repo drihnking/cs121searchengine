@@ -87,6 +87,15 @@ def get_postings(index: dict, token: str) -> list:
         for posting in record['postings']
     ]
 
+def get_postings_cached(index: dict, token: str, cache: dict) -> list:
+    """
+    get_postings with a per-query cache: each token is read
+    from disk at most once per query.
+    """
+    if token not in cache:
+        cache[token] = get_postings(index, token)
+    return cache[token]
+
 def boolean_and_search(tokens: list[str], index: dict) -> list[int]:
     """
     Returns a list of all the docIDs that match the query tokens
