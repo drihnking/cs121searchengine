@@ -226,9 +226,8 @@ def calculate_url_boost(query_tokens, url):
     path = unquote(parsed.path).lower()
 
     # tokenize the url path using the same stemmer
-    url_tokens = set(
-        process_query(path.replace('-', ' ').replace('_', ' '))
-    )
+    path_tokens = process_query(path.replace('-', ' ').replace('_', ' '))
+    url_tokens = set(path_tokens)
 
     unique_terms = set(query_tokens)
 
@@ -240,9 +239,7 @@ def calculate_url_boost(query_tokens, url):
     # reward paths containing the full query phrase
     phrase = "-".join(query_tokens)
 
-    stemmed_path = "-".join(
-        process_query(path.replace('-', ' ').replace('_', ' '))
-    )
+    stemmed_path = "-".join(path_tokens)
 
     if phrase and phrase in stemmed_path:
         boost += 5.0
@@ -392,10 +389,12 @@ def execute_query(query, index, url_mapping, total_docs, extras=None):
     tokens = process_query(query)
     if not tokens:
         return 0, []
-    matching_ids = boolean_and_search(tokens, index)
+
+    cache = {}
+    matching_ids = boolean_and_search(tokens, index, cache)
     if not matching_ids:
         return 0, []
-    ranked = rank_results(tokens, matching_ids, index, total_docs, url_mapping)
+    ranked = rank_results(tokens, matching_ids, index, total_docs, url_mapping, cache)
     ranked = rerank_with_links(tokens, ranked, extras)
     return len(matching_ids), ranked[:5]
 
