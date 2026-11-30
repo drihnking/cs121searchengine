@@ -14,6 +14,8 @@ from main import (
     hamming_distance,
     compute_sha_256_hash,
     find_files,
+    compute_sha_256_hash,
+    find_files,
 
     save_partial,
     build_index,
@@ -140,6 +142,132 @@ class TestIndex(unittest.TestCase):
         tokens2 = ["we", "love", "computer", "science"]
         self.assertEqual(hamming_distance(compute_simhash(tokens1), compute_simhash(tokens2)), 0)
 
+    def test_compute_sha_256_hash_returns_hash(self):
+        tokens = ["comput", "scienc"]
+        self.assertEqual(compute_sha_256_hash(tokens), "16c8c84090a7aed6e2936f73832d0fab257d6fd301fb78ec606459c45fe29b7f")
+
+    def test_find_file_rejects_repeat_urls(self):
+        stats = {
+            'files_seen': 0,
+            'documents': 0,
+            'duplicate_urls_skipped': 0,
+            'near_duplicates_skipped': 0,
+            'exact_duplicates_skipped': 0,
+            'invalid_files': 0
+        }
+        pages = [
+            {
+                "url": "https://cs.ics.uci.edu/0",
+                "content": "<h1>Computer Science</h1>"
+            },
+            {
+                "url": "https://cs.ics.uci.edu/0",
+                "content": "<h1>Computer Engineering</h1>"
+            }
+        ]
+
+        with TemporaryDirectory() as temp_dir:
+            for i, page in enumerate(pages):
+                path = Path(temp_dir) / f"{i}.json"
+                path.write_text(json.dumps(page), encoding="utf-8")
+            documents = list(find_files(Path(temp_dir), stats))
+
+            self.assertEqual(len(documents), 1)
+            self.assertEqual(stats['duplicate_urls_skipped'], 1)
+            self.assertEqual(stats['exact_duplicates_skipped'], 0)
+            self.assertEqual(stats['near_duplicates_skipped'], 0)
+
+    def test_find_file_rejects_near_duplicates(self):
+        stats = {
+            'files_seen': 0,
+            'documents': 0,
+            'duplicate_urls_skipped': 0,
+            'near_duplicates_skipped': 0,
+            'exact_duplicates_skipped': 0,
+            'invalid_files': 0
+        }
+        pages = [
+            {
+                "url": "https://cs.ics.uci.edu/0",
+                "content": "Computer science and software engineering. " * 20
+            },
+            {
+                "url": "https://cs.ics.uci.edu/1",
+                "content": "Computer science and software engineering. " * 20 + "Programming."
+            }
+        ]
+
+        with TemporaryDirectory() as temp_dir:
+            for i, page in enumerate(pages):
+                path = Path(temp_dir) / f"{i}.json"
+                path.write_text(json.dumps(page), encoding="utf-8")
+            documents = list(find_files(Path(temp_dir), stats))
+
+            self.assertEqual(len(documents), 1)
+            self.assertEqual(stats['duplicate_urls_skipped'], 0)
+            self.assertEqual(stats['exact_duplicates_skipped'], 0)
+            self.assertEqual(stats['near_duplicates_skipped'], 1)
+
+    def test_find_file_rejects_exact_duplicates(self):
+        stats = {
+            'files_seen': 0,
+            'documents': 0,
+            'duplicate_urls_skipped': 0,
+            'near_duplicates_skipped': 0,
+            'exact_duplicates_skipped': 0,
+            'invalid_files': 0
+        }
+        pages = [
+            {
+                "url": "https://cs.ics.uci.edu/0",
+                "content": "<h1>Computer Science</h1>"
+            },
+            {
+                "url": "https://cs.ics.uci.edu/1",
+                "content": "<h1>Computer Science</h1>"
+            }
+        ]
+        
+        with TemporaryDirectory() as temp_dir:
+            for i, page in enumerate(pages):
+                path = Path(temp_dir) / f"{i}.json"
+                path.write_text(json.dumps(page), encoding="utf-8")
+            documents = list(find_files(Path(temp_dir), stats))
+
+            self.assertEqual(len(documents), 1)
+            self.assertEqual(documents[0]['url'], "https://cs.ics.uci.edu/0")
+            self.assertEqual(stats['duplicate_urls_skipped'], 0)
+            self.assertEqual(stats['near_duplicates_skipped'], 0)
+            self.assertEqual(stats['exact_duplicates_skipped'], 1)
+
+    def test_different_content_not_removed(self):
+        stats = {
+            'files_seen': 0,
+            'documents': 0,
+            'duplicate_urls_skipped': 0,
+            'near_duplicates_skipped': 0,
+            'exact_duplicates_skipped': 0,
+            'invalid_files': 0
+        }
+        pages = [
+            {
+                "url": "https://cs.ics.uci.edu/0",
+                "content": "<h1>Computer Science</h1>"
+            },
+            {
+                "url": "https://cs.ics.uci.edu/1",
+                "content": "<h1>Computer Engineering</h1>"
+            }
+        ]
+
+        with TemporaryDirectory() as temp_dir:
+            for i, page in enumerate(pages):
+                path = Path(temp_dir) / f"{i}.json"
+                path.write_text(json.dumps(page), encoding="utf-8")
+            documents = list(find_files(Path(temp_dir), stats))
+
+            self.assertEqual(len(documents), 2)
+            self.assertEqual(stats['exact_duplicates_skipped'], 0)
     def test_compute_sha_256_hash_returns_hash(self):
         tokens = ["comput", "scienc"]
         self.assertEqual(compute_sha_256_hash(tokens), "16c8c84090a7aed6e2936f73832d0fab257d6fd301fb78ec606459c45fe29b7f")
