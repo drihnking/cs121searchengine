@@ -87,27 +87,72 @@ def get_postings(index: dict, token: str) -> list:
         for posting in record['postings']
     ]
 
-def boolean_and_search(tokens: list[str], index: dict) -> list[int]:
+def get_postings_cached(index: dict, token: str, cache: dict) -> list:
     """
-    Returns a list of all the docIDs that match the query tokens
+    get_postings with a per-query cache: each token is read
+    from disk at most once per query.
+    """
+    if token not in cache:
+        cache[token] = get_postings(index, token)
+    return cache[token]
+
+# def boolean_and_search(tokens: list[str], index: dict) -> list[int]:
+#     """
+#     Returns a list of all the docIDs that match the query tokens
+#     """
+#     if not tokens:
+#         return []
+
+#     match = None
+#     for token in tokens:
+#         posting = get_postings(index, token)
+#         doc_ids = [entry[0] for entry in posting]
+
+#         if match is None:
+#             match = doc_ids
+#         else:
+#             match = _intersect(match, doc_ids)
+
+#         # If match does not contain any doc_ids that fufill the query, immediately return
+#         if not match:
+#             return []
+        
+#     return match
+
+def boolean_and_search(tokens: list[str], index: dict, cache: dict = None) -> list[int]:
+    """
+    Returns a list of all the docIDs that match the query tokens.
+    Fetches each unique token's postings once, then intersects
+    the smallest posting lists first.
     """
     if not tokens:
         return []
 
-    match = None
-    for token in tokens:
-        posting = get_postings(index, token)
-        doc_ids = [entry[0] for entry in posting]
+    if cache is None:
+        cache = {}
 
-        if match is None:
-            match = doc_ids
-        else:
-            match = _intersect(match, doc_ids)
+    unique_tokens = list(dict.fromkeys(tokens))
 
-        # If match does not contain any doc_ids that fufill the query, immediately return
+    # fetch all postings first; ranking will reuse them via the cache
+    doc_id_lists = []
+    for token in unique_tokens:
+        postings = get_postings_cached(index, token, cache)
+
+        # a term with no postings can never satisfy AND
+        if not postings:
+            return []
+
+        doc_id_lists.append([entry[0] for entry in postings])
+
+    # starting with the smallest list 
+    doc_id_lists.sort(key=len)
+
+    match = doc_id_lists[0]
+    for doc_ids in doc_id_lists[1:]:
+        match = _intersect(match, doc_ids)
         if not match:
             return []
-        
+
     return match
 
 def _intersect(p1: list[int], p2: list[int]) -> list[int]:
@@ -181,9 +226,8 @@ def calculate_url_boost(query_tokens, url):
     path = unquote(parsed.path).lower()
 
     # tokenize the url path using the same stemmer
-    url_tokens = set(
-        process_query(path.replace('-', ' ').replace('_', ' '))
-    )
+    path_tokens = process_query(path.replace('-', ' ').replace('_', ' '))
+    url_tokens = set(path_tokens)
 
     unique_terms = set(query_tokens)
 
@@ -195,9 +239,7 @@ def calculate_url_boost(query_tokens, url):
     # reward paths containing the full query phrase
     phrase = "-".join(query_tokens)
 
-    stemmed_path = "-".join(
-        process_query(path.replace('-', ' ').replace('_', ' '))
-    )
+    stemmed_path = "-".join(path_tokens)
 
     if phrase and phrase in stemmed_path:
         boost += 5.0
@@ -235,7 +277,8 @@ def rank_results(
     matching_doc_ids,
     index,
     total_docs,
-    url_mapping
+    url_mapping,
+    cache=None
 ):
     """
     combine weighted tf-idf, url matching,
@@ -243,6 +286,9 @@ def rank_results(
     """
     if not matching_doc_ids:
         return []
+
+    if cache is None:
+        cache = {}
 
     unique_tokens = list(dict.fromkeys(query_tokens))
 
@@ -258,7 +304,7 @@ def rank_results(
 
     # 1. existing weighted tf-idf
     for token in unique_tokens:
-        postings = get_postings(index, token)
+        postings = get_postings_cached(index, token, cache)
         df = len(postings)
 
         for doc_id, tf, important_tf, positions in postings:
@@ -278,7 +324,7 @@ def rank_results(
     for n in (2, 3):
         for i in range(len(query_tokens) - n + 1):
             ngram = make_ngram_key(query_tokens[i:i + n])
-            postings = get_postings(index, ngram)
+            postings = get_postings_cached(index, ngram, cache)
             df = len(postings)
 
             for doc_id, tf, important_tf, positions in postings:
@@ -343,10 +389,12 @@ def execute_query(query, index, url_mapping, total_docs, extras=None):
     tokens = process_query(query)
     if not tokens:
         return 0, []
-    matching_ids = boolean_and_search(tokens, index)
+
+    cache = {}
+    matching_ids = boolean_and_search(tokens, index, cache)
     if not matching_ids:
         return 0, []
-    ranked = rank_results(tokens, matching_ids, index, total_docs, url_mapping)
+    ranked = rank_results(tokens, matching_ids, index, total_docs, url_mapping, cache)
     ranked = rerank_with_links(tokens, ranked, extras)
     return len(matching_ids), ranked[:5]
 
