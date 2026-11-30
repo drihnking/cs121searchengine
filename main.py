@@ -79,6 +79,13 @@ def hamming_distance(hash1, hash2):
     """
     return (hash1 ^ hash2).bit_count()
 
+def compute_sha_256_hash(tokens):
+    """
+    computes the 256-bit hash using SHA-256.
+    """
+    content = " ".join(tokens)
+    return hashlib.sha256(content.encode("utf-8")).hexdigest();
+
 def find_files(p: Path, stats):
     """
     read documents one at a time and skip duplicate pages.
@@ -87,6 +94,7 @@ def find_files(p: Path, stats):
     parsing_time = 0 # tracks the time taken to parse every document
 
     seen_urls = set()
+    seen_content_hashes = set()
     fingerprints = []
     bands = defaultdict(set)
 
@@ -121,11 +129,19 @@ def find_files(p: Path, stats):
                     stats['duplicate_urls_skipped'] += 1
                     continue
 
-                fingerprint = None
-                match_id = None
-
                 tokens = document['tokens']
 
+                # exact duplicate content check
+                content_hash = compute_sha_256_hash(tokens)
+                if content_hash in seen_content_hashes:
+                    stats['exact_duplicates_skipped'] += 1
+                    seen_urls.add(url)
+                    continue
+                seen_content_hashes.add(content_hash)
+
+                # similar content check
+                fingerprint = None
+                match_id = None
                 if len(tokens) >= MIN_NEAR_DUP_TOKENS:
                     fingerprint = compute_simhash(tokens)
 
@@ -532,6 +548,7 @@ if __name__ == '__main__':
         'documents': 0,
         'duplicate_urls_skipped': 0,
         'near_duplicates_skipped': 0,
+        'exact_duplicates_skipped': 0,
         'invalid_files': 0
     }
 
@@ -554,5 +571,6 @@ if __name__ == '__main__':
     print(f"Partial indexes: {stats['partial_indexes_written']}")
     print(f"Duplicate URLs: {stats['duplicate_urls_skipped']}")
     print(f"Near-duplicates: {stats['near_duplicates_skipped']}")
+    print(f"Exact duplicates: {stats['exact_duplicates_skipped']}")
     print(f"Index saved to: {args.output}")
 
