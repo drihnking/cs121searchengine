@@ -96,27 +96,63 @@ def get_postings_cached(index: dict, token: str, cache: dict) -> list:
         cache[token] = get_postings(index, token)
     return cache[token]
 
-def boolean_and_search(tokens: list[str], index: dict) -> list[int]:
+# def boolean_and_search(tokens: list[str], index: dict) -> list[int]:
+#     """
+#     Returns a list of all the docIDs that match the query tokens
+#     """
+#     if not tokens:
+#         return []
+
+#     match = None
+#     for token in tokens:
+#         posting = get_postings(index, token)
+#         doc_ids = [entry[0] for entry in posting]
+
+#         if match is None:
+#             match = doc_ids
+#         else:
+#             match = _intersect(match, doc_ids)
+
+#         # If match does not contain any doc_ids that fufill the query, immediately return
+#         if not match:
+#             return []
+        
+#     return match
+
+def boolean_and_search(tokens: list[str], index: dict, cache: dict = None) -> list[int]:
     """
-    Returns a list of all the docIDs that match the query tokens
+    Returns a list of all the docIDs that match the query tokens.
+    Fetches each unique token's postings once, then intersects
+    the smallest posting lists first.
     """
     if not tokens:
         return []
 
-    match = None
-    for token in tokens:
-        posting = get_postings(index, token)
-        doc_ids = [entry[0] for entry in posting]
+    if cache is None:
+        cache = {}
 
-        if match is None:
-            match = doc_ids
-        else:
-            match = _intersect(match, doc_ids)
+    unique_tokens = list(dict.fromkeys(tokens))
 
-        # If match does not contain any doc_ids that fufill the query, immediately return
+    # fetch all postings first; ranking will reuse them via the cache
+    doc_id_lists = []
+    for token in unique_tokens:
+        postings = get_postings_cached(index, token, cache)
+
+        # a term with no postings can never satisfy AND
+        if not postings:
+            return []
+
+        doc_id_lists.append([entry[0] for entry in postings])
+
+    # starting with the smallest list 
+    doc_id_lists.sort(key=len)
+
+    match = doc_id_lists[0]
+    for doc_ids in doc_id_lists[1:]:
+        match = _intersect(match, doc_ids)
         if not match:
             return []
-        
+
     return match
 
 def _intersect(p1: list[int], p2: list[int]) -> list[int]:
@@ -244,7 +280,8 @@ def rank_results(
     matching_doc_ids,
     index,
     total_docs,
-    url_mapping
+    url_mapping,
+    cache=None
 ):
     """
     combine weighted tf-idf, url matching,
@@ -252,6 +289,9 @@ def rank_results(
     """
     if not matching_doc_ids:
         return []
+
+    if cache is None:
+        cache = {}
 
     unique_tokens = list(dict.fromkeys(query_tokens))
 
@@ -267,7 +307,7 @@ def rank_results(
 
     # 1. existing weighted tf-idf
     for token in unique_tokens:
-        postings = get_postings(index, token)
+        postings = get_postings_cached(index, token, cache)
         df = len(postings)
 
         for doc_id, tf, important_tf, positions in postings:
@@ -287,7 +327,7 @@ def rank_results(
     for n in (2, 3):
         for i in range(len(query_tokens) - n + 1):
             ngram = make_ngram_key(query_tokens[i:i + n])
-            postings = get_postings(index, ngram)
+            postings = get_postings_cached(index, ngram, cache)
             df = len(postings)
 
             for doc_id, tf, important_tf, positions in postings:
