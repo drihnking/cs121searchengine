@@ -62,3 +62,95 @@ def build_test_index(index_dir: Path, docs: dict[int, str]):
     with (index_dir / 'index_stats.json').open('w', encoding='utf-8') as f:
         json.dump({'documents': len(docs)}, f)
 
+# --- Boolean retrieval tests ---
+class BooleanRetrievalTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.tmp.name)
+        # Sample documents for testing
+        cls.docs = {
+            0: "apple banana cherry",
+            1: "apple banana",
+            2: "banana cherry",
+            3: "apple apple apple",
+        }
+
+        build_test_index(cls.dir, cls.docs)
+        cls.index = search.load_index(cls.dir)
+
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def search_ids(self, query: str):
+        """
+        Helper method to run a query and return the list of matching doc_ids."""
+        return search.boolean_and_search(search.process_query(query), self.index)
+
+    def test_single_term(self):
+        self.assertEqual(self.search_ids("apple"), [0, 1, 3])
+
+    def test_two_terms_and(self):
+        self.assertEqual(self.search_ids("banana cherry"), [0, 2])
+
+    def test_three_terms_and(self):
+        self.assertEqual(self.search_ids("apple banana cherry"), [0])
+
+    def test_missing_term(self):
+        self.assertEqual(self.search_ids("apple notindexed"), [])
+
+    def test_repeated_terms(self):
+        self.assertEqual(self.search_ids("apple apple banana"), 
+                         self.search_ids("apple banana"))
+
+    def test_empty_query(self):
+        self.assertEqual(self.search_ids(""), [])
+
+    def test_whitespace_query(self):
+        self.assertEqual(self.search_ids("   "), [])
+
+    def test_punctuation_query(self):
+        self.assertEqual(self.search_ids("apple, banana!!"), 
+                         self.search_ids("apple banana"))
+
+    # --- Tokenization / stemming consistency with main.py ---
+    def test_tokenization_consistency(self):
+        """
+        Ensure that the tokenization and stemming in search.py 
+        is consistent with main.py.
+        """
+        self.assertEqual(search.process_query("Running APPLES!"),
+                         tokenize_and_stem("Running APPLES!"))
+
+    # --- Lexicon offsets and postings retrieval ---
+    def test_postings_via_lexicon_offsets(self):
+        """
+        Verify that the offsets in lexicon.jsonl 
+        correctly point to the postings in inverted_index.jsonl.
+        """
+        token = search.process_query("apple")[0]
+        postings = search.get_postings(token, self.index)
+        self.assertEqual([p[0] for p in postings], [0, 1, 3])  # doc_ids for "apple"
+
+        tf_by_doc = {p[0]: p[1] for p in postings}
+        self.assertEqual(tf_by_doc[0], 1)  # doc 0 has 1 occurrence of "apple"
+
+    def test_unknown_token(self):
+        """
+        Ensure that searching for a token not in the lexicon returns an empty list.
+        """
+        self.assertEqual(self.get_postings(self.index, "notinthedict"), [])
+
+    def test_positions_retrieval(self):
+        """
+        Verify that the positions of tokens in documents 
+        are correctly stored and retrieved.
+        """
+        token = search.process_query("cherry")[0]
+        postings = search.get_postings(token, self.index)
+        positions_by_doc = {p[0]: p[3] for p in postings}
+        # "apple banana cherry" -> "cherry" is at position 2 in doc 0
+        self.assertEqual(positions_by_doc[0], [2])  
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
