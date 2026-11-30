@@ -276,5 +276,24 @@ class RankingTests(unittest.TestCase):
         scores = [score for _, score in ranked]
         self.assertEqual(scores, sorted(scores, reverse=True))
 
+    def test_no_token_fetched_from_disk_twice(self):
+        calls = []
+        original = search.get_postings
+
+        def counting_get_postings(index, token):
+            calls.append(token)
+            return original(index, token)
+
+        search.get_postings = counting_get_postings
+        try:
+            search.execute_query(
+                "red fox", self.index, self.url_mapping, len(self.docs), None
+            )
+        finally:
+            search.get_postings = original   # always restore, even on failure
+
+        self.assertEqual(len(calls), len(set(calls)),
+                         f"duplicate disk reads: {calls}")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
