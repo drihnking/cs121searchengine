@@ -67,6 +67,8 @@ def build_link_data(corpus, output_dir, max_links_per_page=10000,
     urls = load_document_urls(output_dir / 'url_mapping.jsonl')
     lookup = make_url_lookup(urls)
     graph_path = output_dir / 'link_graph.jsonl'
+    # short page excerpts are saved for optional result summaries
+    snippets_path = output_dir / 'page_snippets.jsonl'
     seen = set()
     total_edges = scanned = skipped = 0
     counts = Counter()
@@ -75,7 +77,8 @@ def build_link_data(corpus, output_dir, max_links_per_page=10000,
     # Temporary partials are deleted after a successful or failed build.
     with tempfile.TemporaryDirectory(prefix='anchor_parts_') as scratch:
         partial_dir = Path(scratch)
-        with graph_path.open('w', encoding='utf-8') as out:
+        with graph_path.open('w', encoding='utf-8') as out, \
+             snippets_path.open('w', encoding='utf-8') as snippets:
             for root, dirs, names in os.walk(corpus):
                 dirs.sort()
                 for name in sorted(names):
@@ -95,14 +98,28 @@ def build_link_data(corpus, output_dir, max_links_per_page=10000,
                             continue
                         # Mark as seen only after completing the page successfully.
                         soup = BeautifulSoup(html, 'html.parser')
+                        for tag in soup(['script', 'style', 'noscript', 'template']):
+                            tag.decompose()
+                        snippet = soup.get_text(' ', strip=True)[:3500]
+                        # snippets use the indexed document id so they match the displayed result
+                        snippets.write(json.dumps({'doc_id': source, 'text': snippet}) + '\n')
                         destinations = set()
                         anchor_counts = Counter()
                         for anchor in soup.find_all('a', href=True, limit=max_links_per_page):
                             href = anchor.get('href', '')
                             if not isinstance(href, str):
                                 continue
-                            target_url = urljoin(url, href)
-                            target = next((lookup[k] for k in url_keys(target_url) if k in lookup), None)
+
+                            # skip malformed links without discarding the rest of the page
+                            try:
+                                target_url = urljoin(url, href)
+                                target = next(
+                                        (lookup[k] for k in url_keys(target_url) if k in lookup),
+                                        None
+                                    )
+                            except ValueError:
+                                continue
+
                             if target is None or target == source:
                                 continue
                             destinations.add(target)
@@ -127,7 +144,8 @@ def build_link_data(corpus, output_dir, max_links_per_page=10000,
 
     # To do: benchmark peak memory and runtime on the full developer collection.
     return {'indexed_documents': len(urls), 'pages_scanned': scanned,
-            'edges': total_edges, 'files_skipped': skipped, **anchor_stats}
+            'edges': total_edges, 'files_skipped': skipped,
+            'snippet_path': str(snippets_path), **anchor_stats}
 
 
 def load_graph(path, document_count=None):
@@ -181,33 +199,102 @@ def compute_hits(graph, seed_docs, max_seeds=200, max_base=2000, iterations=25, 
     roots = list(dict.fromkeys(seed_docs))[:max_seeds]
     if not roots:
         return {}
+
     roots_set = set(roots)
     reverse = reverse_graph if reverse_graph is not None else build_reverse_graph(graph)
     base = set(roots)
-    # Preserve the original bounded-base heuristic; never exceed max_base.
+
+    # preserve the original bounded-base heuristic; never exceed max_base
+    limit = max(max_base, len(roots_set))
     for source in roots:
         for neighbor in sorted(set(graph.get(source, ())) | set(reverse.get(source, ()))):
-            if len(base) >= max(max_base, len(roots_set)):
+            if len(base) >= limit:
                 break
             base.add(neighbor)
-        if len(base) >= max(max_base, len(roots_set)):
+        if len(base) >= limit:
             break
-    adjacency = {u: [v for v in graph.get(u, ()) if v in base and v != u] for u in base}
-    authorities = dict.fromkeys(base, 1.0)
-    hubs = dict.fromkeys(base, 1.0)
+
+    # use sparse matrix multiplication when scipy is available
+    try:
+        import numpy as np
+        from scipy.sparse import csr_matrix
+    except ImportError:
+        return _compute_hits_without_scipy(
+            graph, roots, base, iterations
+        )
+
+    nodes = list(base)
+    node_index = {doc_id: i for i, doc_id in enumerate(nodes)}
+    rows = []
+    cols = []
+    for source in nodes:
+        source_index = node_index[source]
+        for target in graph.get(source, ()):
+            if target in base and target != source:
+                rows.append(source_index)
+                cols.append(node_index[target])
+
+    size = len(nodes)
+    adjacency = csr_matrix(
+        (np.ones(len(rows), dtype=np.float64), (rows, cols)),
+        shape=(size, size),
+    )
+    reverse_adjacency = adjacency.transpose().tocsr()
+
+    authorities = np.ones(size, dtype=np.float64)
+    hubs = np.ones(size, dtype=np.float64)
     for _ in range(iterations):
-        a = dict.fromkeys(base, 0.0)
-        for source, targets in adjacency.items():
-            for target in targets:
-                a[target] += hubs[source]
-        norm = math.sqrt(sum(x*x for x in a.values())) or 1.0
-        a = {u: x/norm for u, x in a.items()}
-        h = {u: sum(a[v] for v in targets) for u, targets in adjacency.items()}
-        norm = math.sqrt(sum(x*x for x in h.values())) or 1.0
-        h = {u: x/norm for u, x in h.items()}
-        authorities, hubs = a, h
-    best = max(authorities.values(), default=0) or 1.0
-    return {u: authorities.get(u, 0)/best for u in roots_set}
+        authorities = reverse_adjacency @ hubs
+        norm = np.linalg.norm(authorities) or 1.0
+        authorities /= norm
+
+        hubs = adjacency @ authorities
+        norm = np.linalg.norm(hubs) or 1.0
+        hubs /= norm
+
+    best = max(float(authorities.max()), 0.0) or 1.0
+    return {
+        doc_id: float(authorities[node_index[doc_id]] / best)
+        for doc_id in roots_set
+    }
+
+
+def _compute_hits_without_scipy(graph, roots, base, iterations):
+    """fall back to the existing list-based calculation"""
+    roots_set = set(roots)
+    nodes = list(base)
+    node_index = {doc_id: i for i, doc_id in enumerate(nodes)}
+    size = len(nodes)
+    adjacency = [
+        [
+            node_index[target]
+            for target in graph.get(source, ())
+            if target in base and target != source
+        ]
+        for source in nodes
+    ]
+    authorities = [1.0] * size
+    hubs = [1.0] * size
+    for _ in range(iterations):
+        new_authorities = [0.0] * size
+        for source_index, targets in enumerate(adjacency):
+            hub_score = hubs[source_index]
+            for target_index in targets:
+                new_authorities[target_index] += hub_score
+        norm = math.sqrt(sum(score * score for score in new_authorities)) or 1.0
+        new_authorities = [score / norm for score in new_authorities]
+        new_hubs = [
+            sum(new_authorities[target] for target in targets)
+            for targets in adjacency
+        ]
+        norm = math.sqrt(sum(score * score for score in new_hubs)) or 1.0
+        hubs = [score / norm for score in new_hubs]
+        authorities = new_authorities
+    best = max(authorities, default=0.0) or 1.0
+    return {
+        doc_id: authorities[node_index[doc_id]] / best
+        for doc_id in roots_set
+    }
 
 
 def build_all(corpus, output_dir):

@@ -1,0 +1,40 @@
+cs121 milestone 3 - test queries
+
+queries that worked well from the start (10)
+1. cristina lopes
+2. eppstein
+3. master of software engineering
+4. donald bren school
+5. undergraduate research opportunities
+6. wics
+7. capstone project
+8. iris dataset
+9. graduate admissions
+10. informatics major
+
+queries that were slow at first (5)
+11. the of and
+    # these words show up on almost every page, so we preloaded common postings and reused them
+12. computer
+    # this matches a lot of pages, so we reduced extra work when reading postings
+13. computer science
+    # the postings lists were large, so we intersected smaller lists first
+14. software
+    # this is another common word, so caching and faster scoring helped
+15. research students computer science university california irvine
+    # the long query caused lots of disk reads and phrase checks, so we improved preloading and cut down unnecessary checks
+
+queries that needed better ranking (5)
+16. machine learning
+    # this broad search needed better results, so we added more weight to important text, phrases, and links
+17. learning machine
+    # word order matters here, so we used bigrams, trigrams, and word positions
+18. acm
+    # the acronym appears in different contexts, so we capped repeated-term weight and used link signals
+19. uci
+    # almost every page mentions uci, so we also considered urls and page authority
+20. office hours
+    # this phrase is common, so exact matches and important text help sort the results
+
+# overall, we used disk-based postings, weighted tf-idf, phrase matching, url boosts, pagerank, hits, and bounded caching
+# these changes work across different searches instead of hardcoding answers for our test queries

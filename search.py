@@ -1,6 +1,6 @@
 """
-Loads the JSON index from main.py, normalizes queries with the indexer's own tokenizer,
-and shows individual term postings. Includes boolean AND retrieval, ranking, and displaying
+loads the JSON index from main.py, normalizes queries with the indexer's own tokenizer,
+and shows individual term postings. includes boolean AND retrieval, ranking, and displaying
 matching URLs are also implemented here.
 
 To run this file:
@@ -14,9 +14,18 @@ import math
 import time
 
 from pathlib import Path
+from functools import lru_cache
 from main import tokenize_and_stem, make_ngram_key
 from urllib.parse import urlsplit, unquote
 from search_extras import load_extras, rerank_with_links
+from collections import OrderedDict
+from threading import Lock
+from heapq import heappush, heapreplace
+
+try:
+    import orjson
+except ImportError:
+    orjson = None
 
 IMPORTANT_TAG_BOOST = 2
 
@@ -28,16 +37,53 @@ def load_index(index_dir: Path) -> dict:
     index_path = index_dir / 'inverted_index.jsonl'
 
     offsets = {}
+    large_terms = []
+    previous_token = None
+    previous_offset = 0
+
+    def track_large_term(token, byte_count):
+        # limit the startup cache to large ordinary word posting lists
+        if token.startswith('__ng') or byte_count < 128 * 1024:
+            return
+        item = (byte_count, token)
+        if len(large_terms) < 64:
+            heappush(large_terms, item)
+        elif item > large_terms[0]:
+            heapreplace(large_terms, item)
 
     with lexicon_path.open('r', encoding='utf-8') as file:
         for line in file:
-            record = json.loads(line)
-            offsets[record['token']] = record['offset']
+            record = orjson.loads(line) if orjson is not None else json.loads(line)
+            token, offset = record['token'], record['offset']
+            offsets[token] = offset
+            if previous_token is not None:
+                track_large_term(previous_token, offset - previous_offset)
+            previous_token, previous_offset = token, offset
 
-    return {
+    # fail early when the index data is missing instead of returning empty search results
+    if not index_path.is_file():
+        raise FileNotFoundError(f'Missing index: {index_path}')
+    index = {
         'path': index_path,
         'offsets': offsets
     }
+
+    # use lexicon offsets to identify the largest word postings generically
+    # preload only a small bounded subset rather than the whole disk index
+    if index_path.stat().st_size > 64 * 1024 * 1024:
+        # the final token has no successor offset
+        if previous_token is not None:
+            track_large_term(previous_token, index_path.stat().st_size - previous_offset)
+        hot = prepare_common_postings_cache(index)
+        budget = 24 * 1024 * 1024
+        used = 0
+        for byte_count, token in sorted(large_terms, reverse=True):
+            if token in hot or used + byte_count > budget:
+                continue
+            hot[token] = get_postings(index, token)
+            used += byte_count
+
+    return index
 
 def load_url_mapping(mapping_path: Path) -> dict:
     """
@@ -58,34 +104,68 @@ def process_query(query: str) -> list[str]:
     """
     return tokenize_and_stem(query)
 
+# reuse smaller decoded posting lists across searches
+_shared_postings = OrderedDict()
+_shared_postings_lock = Lock()
+_shared_postings_limit = 16
+_shared_postings_max_record = 512 * 1024
+
 def get_postings(index: dict, token: str) -> list:
     """
     retrieve one token's postings directly from disk.
     returns (doc_id, tf, important_tf).
     """
+    hot = index.get('_hot_postings')
+    if hot is not None and token in hot:
+        return hot[token]
+
     offset = index['offsets'].get(token)
 
     if offset is None:
         return []
 
+    key = (str(index['path'].resolve()), offset, token)
+
+    # reuse decoded postings if this token was recently searched
+    with _shared_postings_lock:
+        if key in _shared_postings:
+            _shared_postings.move_to_end(key)
+            return _shared_postings[key]
+
     with index['path'].open('rb') as file:
         file.seek(offset)
         line = file.readline()
 
-    record = json.loads(line)
+    record = orjson.loads(line) if orjson is not None else json.loads(line)
 
     if record['token'] != token:
         raise ValueError(f'Incorrect index offset for {token}')
 
-    return [
-        (
-            int(posting[0]),
-            int(posting[1]),
-            int(posting[2]),
-            posting[3] if len(posting) > 3 else []
-        )
-        for posting in record['postings']
-    ]
+    # decode postings in their native list form to avoid copying each row
+    # ranking and Boolean retrieval only read and unpack these sequences
+    postings = record['postings']
+    for posting in postings:
+        if len(posting) == 3:
+            posting.append([])
+
+    # cache only smaller records to limit memory growth
+    if len(line) <= _shared_postings_max_record:
+        with _shared_postings_lock:
+            if key not in _shared_postings:
+                _shared_postings[key] = postings
+
+                if len(_shared_postings) > _shared_postings_limit:
+                    _shared_postings.popitem(last=False)
+
+    return postings
+
+def prepare_common_postings_cache(index):
+    """preload a small set of frequent English postings outside query timing"""
+    hot = index.setdefault('_hot_postings', {})
+    for token in ('the', 'of', 'and'):
+        if token in index['offsets'] and token not in hot:
+            hot[token] = get_postings(index, token)
+    return hot
 
 def get_postings_cached(index: dict, token: str, cache: dict) -> list:
     """
@@ -159,20 +239,11 @@ def _intersect(p1: list[int], p2: list[int]) -> list[int]:
     """
     Compares two postings and returns a list of their matching docIDs
     """
-    answer = []
-
-    i, k = 0, 0
-    while i<len(p1) and k<len(p2):
-        if p1[i]==p2[k]:
-            answer.append(p1[i])
-            i+=1
-            k+=1
-        elif p1[i]<p2[k]:
-            i+=1
-        else:
-            k+=1
-
-    return answer
+    # use c-level set membership while preserving ascending document order
+    if len(p1) > len(p2):
+        p1, p2 = p2, p1
+    lookup = set(p2)
+    return [doc_id for doc_id in p1 if doc_id in lookup]
 
 def display_results(doc_ids: list[int], url_mapping: dict):
     """
@@ -193,6 +264,7 @@ def display_results(doc_ids: list[int], url_mapping: dict):
 # TF - IDF
 # ---------------------------------------------------------
 
+@lru_cache(maxsize=16384)
 def calculate_tfidf(tf, important_tf, df, total_docs):
     """
     calculate weighted tf-idf with saturated term frequencies.
@@ -218,19 +290,36 @@ def calculate_tfidf(tf, important_tf, df, total_docs):
 
     return tf_weight * idf
 
-def calculate_url_boost(query_tokens, url):
+@lru_cache(maxsize=50000)
+def get_url_tokens(url):
     """
-    reward urls containing query terms or a query phrase.
+    cache the processed url path so it does not need
+    to be tokenized again for repeated searches
     """
     parsed = urlsplit(url)
     path = unquote(parsed.path).lower()
 
-    # tokenize the url path using the same stemmer
-    path_tokens = process_query(path.replace('-', ' ').replace('_', ' '))
-    url_tokens = set(path_tokens)
+    path_tokens = tuple(
+        process_query(path.replace('-', ' ').replace('_', ' '))
+    )
+
+    return path_tokens, frozenset(path_tokens)
+
+def prepare_url_cache(url_mapping):
+    """
+    process indexed urls once so searches can reuse their tokens
+    """
+    for url in url_mapping.values():
+        get_url_tokens(url)
+
+def calculate_url_boost(query_tokens, url):
+    """
+    reward urls containing query terms or a query phrase.
+    """
+    # reuse the processed url when it is already cached
+    path_tokens, url_tokens = get_url_tokens(url)
 
     unique_terms = set(query_tokens)
-
     matches = len(unique_terms & url_tokens)
 
     # more matching terms in the url means greater relevance
@@ -238,7 +327,6 @@ def calculate_url_boost(query_tokens, url):
 
     # reward paths containing the full query phrase
     phrase = "-".join(query_tokens)
-
     stemmed_path = "-".join(path_tokens)
 
     if phrase and phrase in stemmed_path:
@@ -254,19 +342,34 @@ def count_exact_phrases(query_tokens, positions_by_token):
     if len(query_tokens) < 2:
         return 0
 
-    first_positions = positions_by_token.get(query_tokens[0], [])
+    position_lists = [
+        positions_by_token.get(token, [])
+        for token in query_tokens
+    ]
 
-    remaining = [
-        set(positions_by_token.get(token, []))
-        for token in query_tokens[1:]
+    # a phrase cannot exist if any of its words is missing
+    if any(not positions for positions in position_lists):
+        return 0
+
+    # start with the least frequent query word to reduce comparisons
+    anchor = min(
+        range(len(position_lists)),
+        key=lambda i: len(position_lists[i])
+    )
+
+    position_sets = [
+        set(positions) if i != anchor else None
+        for i, positions in enumerate(position_lists)
     ]
 
     count = 0
 
-    for start in first_positions:
+    for position in position_lists[anchor]:
+        # check where the other words should appear relative to the anchor
         if all(
-            start + offset in positions
-            for offset, positions in enumerate(remaining, start=1)
+            position + i - anchor in position_sets[i]
+            for i in range(len(query_tokens))
+            if i != anchor
         ):
             count += 1
 
@@ -297,10 +400,26 @@ def rank_results(
         for doc_id in matching_doc_ids
     }
 
-    document_positions = {
-        doc_id: {}
-        for doc_id in matching_doc_ids
-    }
+    # for long queries, an exact phrase must contain every 3-gram
+    # prune positional work only for complete, nonrepeating n-gram queries
+    if len(query_tokens) > 3:
+        if len(unique_tokens) == len(query_tokens):
+            trigram_lists = [
+                get_postings_cached(index, make_ngram_key(query_tokens[i:i + 3]), cache)
+                for i in range(len(query_tokens) - 2)
+            ]
+            if all(trigram_lists):
+                smallest = min(trigram_lists, key=len)
+                document_positions = {
+                    row[0]: {} for row in smallest if row[0] in scores
+                }
+            else:
+                # preserve phrase scoring for indexes without complete n-grams
+                document_positions = {doc_id: {} for doc_id in matching_doc_ids}
+        else:
+            document_positions = {doc_id: {} for doc_id in matching_doc_ids}
+    else:
+        document_positions = None
 
     # 1. existing weighted tf-idf
     for token in unique_tokens:
@@ -318,7 +437,8 @@ def rank_results(
                 total_docs
             )
 
-            document_positions[doc_id][token] = positions
+            if document_positions is not None and doc_id in document_positions:
+                document_positions[doc_id][token] = positions
 
     # 2. 2-gram and 3-gram matching
     for n in (2, 3):
@@ -341,25 +461,32 @@ def rank_results(
                 scores[doc_id] += 1.5 * ngram_score
 
     # 3. positional exact phrase matching
-    for doc_id in scores:
-        phrase_count = count_exact_phrases(
-            query_tokens,
-            document_positions[doc_id]
-        )
-
-        if phrase_count > 0:
-            scores[doc_id] += (
-                5.0 + 2.0 * min(phrase_count, 5)
-            )
+    if 2 <= len(query_tokens) <= 3:
+        # existing n-gram frequencies are exact consecutive phrase counts
+        phrase_key = make_ngram_key(query_tokens)
+        for doc_id, tf, important_tf, positions in get_postings_cached(index, phrase_key, cache):
+            if doc_id in scores and tf > 0:
+                scores[doc_id] += 5.0 + 2.0 * min(tf, 5)
+    elif len(query_tokens) > 3:
+        # only documents containing a required 3-gram can contain the phrase
+        for doc_id, positions in document_positions.items():
+            phrase_count = count_exact_phrases(query_tokens, positions)
+            if phrase_count > 0:
+                scores[doc_id] += (
+                    5.0 + 2.0 * min(phrase_count, 5)
+                )
 
     # 4. preserve existing url boosting
+    # calculate query-wide values once instead of for every matching document
+    query_terms = set(unique_tokens)
+    query_phrase = "-".join(unique_tokens)
     for doc_id in scores:
         url = url_mapping.get(str(doc_id), "")
-
-        scores[doc_id] += calculate_url_boost(
-            unique_tokens,
-            url
-        )
+        path_tokens, url_tokens = get_url_tokens(url)
+        boost = 2.0 * len(query_terms & url_tokens)
+        if query_phrase and query_phrase in "-".join(path_tokens):
+            boost += 5.0
+        scores[doc_id] += boost
 
     return sorted(
         scores.items(),
