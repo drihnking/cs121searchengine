@@ -55,6 +55,8 @@ LIMIT_MS = 300
 def load_everything(output_dir: Path):
     index = search.load_index(output_dir)
     url_mapping = search.load_url_mapping(output_dir / 'url_mapping.jsonl')
+    # cache url tokens before measuring search performance
+    search.prepare_url_cache(url_mapping)
     with (output_dir / 'index_stats.json').open('r', encoding='utf-8') as f:
         total_docs = json.load(f)['documents']
     extras = load_extras(output_dir, total_docs)

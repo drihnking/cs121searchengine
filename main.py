@@ -7,6 +7,10 @@ import heapq
 import os 
 import tempfile
 import time
+try:
+    import resource
+except ImportError:
+    resource = None
 
 from pathlib import Path
 from bs4 import BeautifulSoup
@@ -83,14 +87,19 @@ def compute_sha_256_hash(tokens):
     """
     computes the 256-bit hash using SHA-256.
     """
-    content = " ".join(tokens)
-    return hashlib.sha256(content.encode("utf-8")).hexdigest();
+    # whitespace is normalized before hashing so spacing differences do not count as different content
+    if isinstance(tokens, str):
+        content = ' '.join(tokens.split())
+    else:
+        content = ' '.join(tokens)
+    return hashlib.sha256(content.encode('utf-8')).hexdigest()
 
 def find_files(p: Path, stats):
     """
     read documents one at a time and skip duplicate pages.
     yield accepted documents without storing all their tokens.
     """
+    # track total parsing work separately from the rest of the indexing run
     parsing_time = 0 # tracks the time taken to parse every document
 
     seen_urls = set()
@@ -132,11 +141,13 @@ def find_files(p: Path, stats):
                 tokens = document['tokens']
 
                 # exact duplicate content check
-                content_hash = compute_sha_256_hash(tokens)
+                # the hash checks for identical page text even if the urls differ
+                content_hash = document.get('content_hash') or compute_sha_256_hash(tokens)
                 if content_hash in seen_content_hashes:
                     stats['exact_duplicates_skipped'] += 1
                     seen_urls.add(url)
                     continue
+                # only unique content moves on to the simhash comparison
                 seen_content_hashes.add(content_hash)
 
                 # similar content check
@@ -242,7 +253,8 @@ def parse_file(file):
         #'url_id': document_id, # To do: replace with stable numeric ID if necessary
         'url': url.split('#', 1)[0] if isinstance(url, str) else '',
         'tokens': tokens,
-        'important_tokens': important_tokens
+        'important_tokens': important_tokens,
+        'content_hash': compute_sha_256_hash(text)
     }
 
 @lru_cache(maxsize=100000)
@@ -543,6 +555,7 @@ if __name__ == '__main__':
     if args.chunk_docs < 1:
         parser.error('--chunk-docs must be positive')
 
+    # counters from this run are saved with the final index
     stats = {
         'files_seen': 0,
         'documents': 0,
@@ -553,6 +566,7 @@ if __name__ == '__main__':
     }
 
     # find_files now yields one document at a time
+    started = time.perf_counter()
     documents = find_files(corpus_path, stats)
 
     # build, flush, merge, and serialize the index
@@ -562,6 +576,12 @@ if __name__ == '__main__':
         stats,
         args.chunk_docs
     )
+
+    stats['indexing_elapsed_seconds'] = round(time.perf_counter() - started, 3)
+    if resource is not None:
+        stats['peak_rss_kib'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    with (Path(args.output) / 'index_stats.json').open('w', encoding='utf-8') as stream:
+        json.dump(stats, stream, indent=2)
 
     print('\nMilestone 1 Results')
     print('-------------------')
